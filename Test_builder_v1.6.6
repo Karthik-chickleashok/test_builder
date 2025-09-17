@@ -1,0 +1,1396 @@
+"""
+Test Builder — TRE Rule Builder (v1.6.6)
+
+New in v1.6.6:
+1) View menu shows active option with a ✓ (Compact / Comfortable / Large).
+2) Scrollbars added:
+   • Rules table: vertical + horizontal
+   • Keywords list: vertical
+
+Previous highlights:
+• Excel-style drag row selection; Keyword dropdown on click.
+• Export to Excel (.xlsx via openpyxl or auto-fallback to CSV).
+• Paste Excel → VC / Test step; Import Excel (append).
+• Ctrl+D delete; Ctrl+Z undo; Save-on-close; Right-click Edit/Copy cell.
+• DLT keywords: FIND, NOT_FIND, SEQUENCE, COMMENT, WAIT, VERIFY_PROMPT.
+• TRE-aligned export with {"find":{"pattern":...,"literal":true,...}} etc.
+"""
+
+import json
+import csv
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+import re
+import copy
+import os
+
+APP_TITLE = "Test Builder"
+APP_VERSION = "v1.6.6"
+
+COLORS = {
+    "keyword": "#FFF7CC",
+    "teststep": "#FFEBDD",
+    "criteria": "#E6F7FF",
+    "toolbar": "#f0f5ff",
+    "toolbar_btn": "#e9f1ff",
+    "keywords_pane": "#fff7e6",
+}
+
+KEYWORD_BADGE = {
+    "FIND": "🟢",
+    "NOT_FIND": "🔴",
+    "SEQUENCE": "🔵",
+    "COMMENT": "🟡",
+    "WAIT": "⏳",
+    "VERIFY_PROMPT": "❓",
+}
+
+UNDER_DEV_CATEGORIES = ["CAN (under development)", "Ethernet (under development)", "HMI (under development)"]
+
+# ---------------------------
+# Catalog by Category
+# ---------------------------
+CATALOG: Dict[str, Dict[str, Dict[str, Any]]] = {
+    "DLT": {
+        "FIND": {
+            "description": "Find pattern with min/max count checks",
+            "params": [
+                {"name": "name", "type": "str", "required": True},
+                {"name": "pattern", "type": "str", "required": True},
+                {"name": "min_count", "type": "int", "required": False, "default": 1},
+                {"name": "max_count", "type": "int", "required": False},
+                {"name": "ecu_id", "type": "str", "required": False},
+                {"name": "context_id", "type": "str", "required": False},
+                {"name": "level", "type": "str", "required": False,
+                 "enum": ["FATAL", "ERROR", "WARN", "INFO", "DEBUG"]},
+            ],
+        },
+        "NOT_FIND": {
+            "description": "Assert that a pattern does NOT appear",
+            "params": [
+                {"name": "name", "type": "str", "required": True},
+                {"name": "pattern", "type": "str", "required": True},
+                {"name": "ecu_id", "type": "str", "required": False},
+                {"name": "context_id", "type": "str", "required": False},
+                {"name": "level", "type": "str", "required": False,
+                 "enum": ["FATAL", "ERROR", "WARN", "INFO", "DEBUG"]},
+            ],
+        },
+        "SEQUENCE": {
+            "description": "Require patterns to appear in order",
+            "params": [
+                {"name": "name", "type": "str", "required": True},
+                {"name": "patterns", "type": "list", "required": True},
+                {"name": "allow_gaps", "type": "bool", "required": False, "default": True},
+                {"name": "ecu_id", "type": "str", "required": False},
+                {"name": "context_id", "type": "str", "required": False},
+                {"name": "level", "type": "str", "required": False,
+                 "enum": ["FATAL", "ERROR", "WARN", "INFO", "DEBUG"]},
+            ],
+        },
+        "COMMENT": {
+            "description": "Comment only (no verification)",
+            "params": [
+                {"name": "name", "type": "str", "required": True},
+                {"name": "text", "type": "str", "required": True},
+            ],
+        },
+        "WAIT": {
+            "description": "Pause execution for a duration (milliseconds)",
+            "params": [
+                {"name": "name", "type": "str", "required": True},
+                {"name": "millis", "type": "int", "required": True, "default": 1000},
+            ],
+        },
+        "VERIFY_PROMPT": {
+            "description": "Manual Yes/No checkpoint (asks an operator question)",
+            "params": [
+                {"name": "name", "type": "str", "required": True},
+                {"name": "question", "type": "str", "required": True,
+                 "default": "Did the expected behavior occur?"},
+                {"name": "default_yes", "type": "bool", "required": False, "default": True},
+            ],
+        },
+    },
+}
+
+# ---------------------------
+# Data models
+# ---------------------------
+@dataclass
+class Step:
+    id: int
+    category: str
+    keyword: str
+    args: Dict[str, Any] = field(default_factory=dict)
+
+# ---------------------------
+# Utils
+# ---------------------------
+def coerce_value(v: str, typ: str):
+    if typ == "str":
+        return v
+    if typ == "int":
+        return int(v)
+    if typ == "bool":
+        return v.lower() in ("1", "true", "yes", "y", "on")
+    if typ == "list":
+        parts = re.split(r"[,\n\r]+", v)
+        return [t.strip() for t in parts if t.strip()]
+    return v
+
+def make_rule_from_step(step: Step) -> Dict[str, Any]:
+    """Export rule; DLT uses 'find'/'sequence' with literal in 'find'."""
+    a = step.args
+    name = a.get("name") or f"Rule {step.id}"
+
+    if step.keyword == "COMMENT":
+        return {"name": name, "comment": a.get("text", "")}
+
+    if step.keyword == "WAIT":
+        return {"name": name,
+                "find": {"pattern": f"WAIT {a.get('millis', 1000)}ms",
+                         "literal": True, "min_count": 1}}
+
+    if step.keyword == "VERIFY_PROMPT":
+        q = a.get("question", "Did the expected behavior occur?")
+        default = a.get("default_yes", True)
+        return {"name": name,
+                "find": {"pattern": f"PROMPT_YN {q} DEFAULT={'YES' if default else 'NO'}",
+                         "literal": True, "min_count": 1}}
+
+    if step.category == "DLT":
+        base_filters: Dict[str, Any] = {}
+        if a.get("ecu_id"): base_filters["ecu_id"] = a["ecu_id"]
+        if a.get("context_id"): base_filters["context_id"] = a["context_id"]
+        if a.get("level"): base_filters["level"] = a["level"]
+        rule: Dict[str, Any] = {"name": name}
+
+        if step.keyword == "FIND":
+            find_block = {"pattern": a.get("pattern", ""), "literal": True}
+            # min_count robust default
+            try:
+                find_block["min_count"] = int(a.get("min_count", 1) or 1)
+            except Exception:
+                find_block["min_count"] = 1
+            # include max_count if provided (including 0)
+            if "max_count" in a and a["max_count"] not in (None, ""):
+                try:
+                    find_block["max_count"] = int(a["max_count"])
+                except Exception:
+                    pass
+            rule["find"] = find_block
+            if base_filters: rule["filters"] = base_filters
+            return rule
+
+        if step.keyword == "NOT_FIND":
+            rule["find"] = {"pattern": a.get("pattern", ""), "max_count": 0, "literal": True}
+            if base_filters: rule["filters"] = base_filters
+            return rule
+
+        if step.keyword == "SEQUENCE":
+            seq = {"patterns": a.get("patterns", [])}
+            seq["allow_gaps"] = bool(a.get("allow_gaps", True))
+            rule["sequence"] = seq
+            if base_filters: rule["filters"] = base_filters
+            return rule
+
+    # fallback
+    return {"name": name, "find": {"pattern": a.get("pattern",""), "min_count": 1, "literal": True}}
+
+# ---------------------------
+# Undo stack
+# ---------------------------
+class UndoStack:
+    def __init__(self, limit: int = 50):
+        self.limit = limit
+        self.stack: List[Tuple[List[Step], List[int]]] = []
+
+    def push(self, steps: List[Step], selection: List[int]):
+        snap = (copy.deepcopy(steps), list(selection))
+        self.stack.append(snap)
+        if len(self.stack) > self.limit:
+            self.stack.pop(0)
+
+    def pop(self) -> Optional[Tuple[List[Step], List[int]]]:
+        if not self.stack:
+            return None
+        return self.stack.pop()
+
+# ---------------------------
+# Main UI
+# ---------------------------
+class RuleBuilderApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(APP_TITLE)
+        self.geometry("1280x820")
+
+        self.steps: List[Step] = []
+        self._last_save_path: Optional[str] = None
+        self._dirty: bool = False
+
+        self.undo = UndoStack()
+
+        # Track current row height view for ✓ in menu
+        self._row_view = tk.StringVar(value="comfortable")  # compact | comfortable | large
+
+        self._build_menu()
+        self._build_toolbar()
+        self._build_layout()
+        self._refresh_categories()
+        self._refresh_keywords()
+        self._refresh_steps()
+
+        # Inline editor overlay
+        self._inline_editor: Optional[tk.Widget] = None
+        self._inline_editor_info: Optional[Dict[str, Any]] = None
+
+        # Context menu for cells
+        self._ctx_menu = tk.Menu(self, tearoff=0)
+        self._ctx_menu.add_command(label="Edit cell", command=self._edit_cell_from_context)
+        self._ctx_menu.add_command(label="Copy cell", command=self._copy_cell_from_context)
+        self._ctx_menu.add_command(label="Copy row(s)", command=self._copy_rows)
+        self._last_ctx_event: Optional[Tuple[int, int]] = None
+
+        # Bindings
+        self.tree.bind("<Double-1>", self._on_double_click_edit)                 # EDIT on double-click
+        self.tree.bind("<Button-1>", self._maybe_open_keyword_dropdown, add="+")# single-click Keyword opens dropdown
+        self.tree.bind("<Button-3>", self._show_tree_context_menu)               # right-click menu
+        self.tree.bind("<Return>", self._start_edit_current_cell)                # Enter edits current row (Test step)
+        self.tree.bind("<F2>", self._start_edit_current_cell)                    # F2 edits current row (Test step)
+        self.tree.bind("<<TreeviewSelect>>", self._on_step_select)
+
+        # Excel-like drag row selection
+        self.tree.bind("<ButtonPress-1>", self._on_mouse_down, add="+")
+        self.tree.bind("<B1-Motion>", self._on_mouse_drag, add="+")
+        self._drag_start: Optional[int] = None
+
+        # Shortcuts
+        self.bind_all("<Control-z>", self._undo_kb)
+        self.bind_all("<Control-Z>", self._undo_kb)
+        self.bind_all("<Control-Shift-C>", self._copy_cell_keyboard)
+        self.bind_all("<Control-s>", lambda e: self.save_json())
+        self.bind_all("<Control-S>", lambda e: self.save_json())
+        self.bind_all("<Control-Shift-S>", lambda e: self.save_as_json())
+        self.bind_all("<Control-d>", self._delete_rows_kb)
+        self.bind_all("<Control-D>", self._delete_rows_kb)
+
+        # Save-on-close
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self._rows_clipboard: List[Step] = []
+
+    # ----- Menus / Toolbar / Layout -----
+    def _build_menu(self):
+        menubar = tk.Menu(self)
+
+        # File
+        filem = tk.Menu(menubar, tearoff=0)
+        filem.add_command(label="New", command=self.new_doc)
+        filem.add_command(label="Open…", command=self.open_json)
+        filem.add_separator()
+        filem.add_command(label="Save (Ctrl+S)", command=self.save_json)
+        filem.add_command(label="Save As… (Ctrl+Shift+S)", command=self.save_as_json)
+        filem.add_separator()
+        filem.add_command(label="Export…", command=self.export_json)
+        filem.add_command(label="Export to Excel…", command=self.export_to_excel)
+        filem.add_separator()
+        filem.add_command(label="Import Excel… (append)", command=self.import_excel)
+        filem.add_separator()
+        filem.add_command(label="Exit", command=self._on_close)
+        menubar.add_cascade(label="File", menu=filem)
+
+        # View (radiobuttons with ✓)
+        viewm = tk.Menu(menubar, tearoff=0)
+
+        def set_row_view(mode: str):
+            self._row_view.set(mode)
+            if mode == "compact":
+                self._set_row_height(22)
+            elif mode == "comfortable":
+                self._set_row_height(28)
+            else:
+                self._set_row_height(36)
+
+        viewm.add_radiobutton(label="Compact rows",
+                              variable=self._row_view, value="compact",
+                              command=lambda: set_row_view("compact"))
+        viewm.add_radiobutton(label="Comfortable rows",
+                              variable=self._row_view, value="comfortable",
+                              command=lambda: set_row_view("comfortable"))
+        viewm.add_radiobutton(label="Large rows",
+                              variable=self._row_view, value="large",
+                              command=lambda: set_row_view("large"))
+        menubar.add_cascade(label="View", menu=viewm)
+
+        # Help
+        helpm = tk.Menu(menubar, tearoff=0)
+        helpm.add_command(label="Help", command=self.show_help)
+        helpm.add_command(label="About", command=self.show_about)
+        menubar.add_cascade(label="Help", menu=helpm)
+
+        self.config(menu=menubar)
+
+    def _build_toolbar(self):
+        # Title row for toolbar
+        title_bar = tk.Frame(self, bg=COLORS["toolbar"])
+        title_bar.pack(side=tk.TOP, fill=tk.X)
+        tk.Label(title_bar, text="Editor Toolbar", bg=COLORS["toolbar"],
+                 font=("TkDefaultFont", 10, "bold")).pack(anchor="w", padx=10, pady=(8, 0))
+
+        # Buttons row
+        bar = tk.Frame(self, bg=COLORS["toolbar"])
+        bar.pack(side=tk.TOP, fill=tk.X)
+
+        def btn(text, cmd):
+            b = tk.Button(
+                bar, text=text, command=cmd,
+                bg=COLORS["toolbar_btn"], activebackground="#d9e9ff",
+                relief=tk.RAISED, bd=1, padx=10, pady=5,
+            )
+            b.pack(side=tk.LEFT, padx=6, pady=6)
+            return b
+
+        btn("➕  Add Step", self.add_step)
+        tk.Label(bar, text=" ", bg=COLORS["toolbar"]).pack(side=tk.LEFT, padx=4)
+        btn("⬆️  Up", lambda: self.move_step(-1))
+        btn("⬇️  Down", lambda: self.move_step(1))
+        tk.Label(bar, text=" ", bg=COLORS["toolbar"]).pack(side=tk.LEFT, padx=4)
+        btn("📄  Copy rows", self._copy_rows)
+        btn("📋  Paste rows", self._paste_rows)
+        btn("🗑️  Delete", self.del_selected_rows)
+        btn("↩️  Undo (Ctrl+Z)", self.undo_action)
+        tk.Label(bar, text=" ", bg=COLORS["toolbar"]).pack(side=tk.LEFT, padx=4)
+        btn("📊  Paste Excel → VC", self._paste_excel_criteria)
+        btn("📝  Paste Excel → Test step", self._paste_excel_teststep)
+
+    def _build_layout(self):
+        root = ttk.Panedwindow(self, orient=tk.HORIZONTAL)
+        root.pack(fill=tk.BOTH, expand=True)
+
+        # Left pane: Category + Keywords (with scrollbar)
+        left = tk.Frame(root, bg=COLORS["keywords_pane"])
+        tk.Label(left, text="Category", bg=COLORS["keywords_pane"],
+                 font=("TkDefaultFont", 10, "bold")).pack(anchor="w", padx=8, pady=(8, 2))
+
+        self.cat_combo = ttk.Combobox(left, state="readonly")
+        self.cat_combo["values"] = ["DLT"] + UNDER_DEV_CATEGORIES
+        self.cat_combo.set("DLT")
+        self.cat_combo.pack(fill=tk.X, padx=8)
+        self.cat_combo.bind("<<ComboboxSelected>>", self._on_category_change)
+
+        tk.Label(left, text="Keywords", bg=COLORS["keywords_pane"],
+                 font=("TkDefaultFont", 10, "bold")).pack(anchor="w", padx=8, pady=(10, 2))
+
+        self.kw_search = tk.Entry(left)
+        self.kw_search.pack(fill=tk.X, padx=8)
+
+        kw_frame = tk.Frame(left, bg=COLORS["keywords_pane"])
+        kw_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+
+        self.kw_list = tk.Listbox(kw_frame)
+        kw_vsb = ttk.Scrollbar(kw_frame, orient="vertical", command=self.kw_list.yview)
+        self.kw_list.configure(yscrollcommand=kw_vsb.set)
+
+        kw_frame.columnconfigure(0, weight=1)
+        kw_frame.rowconfigure(0, weight=1)
+        self.kw_list.grid(row=0, column=0, sticky="nsew")
+        kw_vsb.grid(row=0, column=1, sticky="ns")
+
+        self.kw_search.bind("<KeyRelease>", lambda e: self._refresh_keywords())
+
+        root.add(left, weight=1)
+
+        # Center: Rules table with scrollbars
+        center = ttk.Frame(root, padding=(6, 0, 6, 6))
+        ttk.Label(center, text="Rules").pack(anchor="w", pady=(8, 4))
+
+        cols = ("#", "Keyword", "Test step", "Verification Criteria")
+
+        tree_wrap = ttk.Frame(center)
+        tree_wrap.pack(fill=tk.BOTH, expand=True)
+
+        self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", selectmode="extended")
+        self.tree.heading("#", text="#")
+        self.tree.column("#", width=40, anchor="center")
+
+        style = ttk.Style(self)
+        try:
+            style.configure("KeywordHeading.Treeview.Heading", background=COLORS["keyword"])
+            style.configure("TestStepHeading.Treeview.Heading", background=COLORS["teststep"])
+            style.configure("CriteriaHeading.Treeview.Heading", background=COLORS["criteria"])
+            self.tree.heading("Keyword", text="Keyword", style="KeywordHeading.Treeview.Heading")
+            self.tree.heading("Test step", text="Test step", style="TestStepHeading.Treeview.Heading")
+            self.tree.heading("Verification Criteria", text="Verification Criteria", style="CriteriaHeading.Treeview.Heading")
+        except Exception:
+            self.tree.heading("Keyword", text="Keyword")
+            self.tree.heading("Test step", text="Test step")
+            self.tree.heading("Verification Criteria", text="Verification Criteria")
+
+        self.tree.column("Keyword", width=220, anchor="w")
+        self.tree.column("Test step", width=360, anchor="w")
+        self.tree.column("Verification Criteria", width=660, anchor="w")
+
+        vsb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
+        hsb = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+
+        tree_wrap.columnconfigure(0, weight=1)
+        tree_wrap.rowconfigure(0, weight=1)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+
+        root.add(center, weight=4)
+
+        # Right: parameters
+        right = ttk.Frame(root, padding=6)
+        ttk.Label(right, text="Parameters").pack(anchor="w")
+        self.param_frame = ttk.Frame(right)
+        self.param_frame.pack(fill=tk.BOTH, expand=True)
+        root.add(right, weight=2)
+
+        # Default row height aligned with current view
+        self._set_row_height(28)
+
+    # ----- Category / Keywords -----
+    def _on_category_change(self, _evt=None):
+        val = self.cat_combo.get()
+        if val != "DLT":
+            self._status_toast("Only DLT is available now. Others are under development.")
+            self.cat_combo.set("DLT")
+        self._refresh_keywords()
+
+    def _refresh_categories(self):
+        pass  # configured in layout
+
+    def _refresh_keywords(self):
+        q = (self.kw_search.get() or "").strip().lower()
+        cat = "DLT"  # only DLT active
+        self.kw_list.delete(0, tk.END)
+        for k in sorted(CATALOG[cat].keys()):
+            if not q or q in k.lower():
+                self.kw_list.insert(tk.END, k)
+
+    def _selected_keyword_from_list(self) -> Optional[str]:
+        sel = self.kw_list.curselection()
+        if not sel:
+            return None
+        return self.kw_list.get(sel[0])
+
+    # ----- Table ops -----
+    def _kw_display(self, kw: str) -> str:
+        badge = KEYWORD_BADGE.get(kw, "⬜")
+        return f"{badge} {kw} ▼"
+
+    def _refresh_steps(self):
+        self.tree.delete(*self.tree.get_children())
+        for i, st in enumerate(self.steps, start=1):
+            keyword = self._kw_display(st.keyword)
+            test_step = st.args.get("name", "") if st.keyword != "COMMENT" else st.args.get("text", st.args.get("name",""))
+            if st.keyword == "SEQUENCE":
+                criteria = ", ".join(st.args.get("patterns", []))
+            elif st.keyword in ("COMMENT", "WAIT", "VERIFY_PROMPT"):
+                if st.keyword == "WAIT":
+                    criteria = f"{st.args.get('millis', 1000)} ms"
+                elif st.keyword == "VERIFY_PROMPT":
+                    criteria = st.args.get("question", "")
+                else:
+                    criteria = ""
+            else:
+                criteria = st.args.get("pattern", "")
+            self.tree.insert("", tk.END, iid=str(i - 1), values=(st.id, keyword, test_step, criteria))
+
+    def _selected_indices(self) -> List[int]:
+        return sorted([int(s) for s in self.tree.selection()])
+
+    def _selected_index(self) -> Optional[int]:
+        inds = self._selected_indices()
+        return inds[0] if inds else None
+
+    def _reindex(self):
+        for i, st in enumerate(self.steps, start=1):
+            st.id = i
+
+    def _snapshot(self):
+        self.undo.push(self.steps, self._selected_indices())
+
+    def _mark_dirty(self, val: bool = True):
+        self._dirty = val
+        star = "*" if self._dirty else ""
+        self.title(f"{APP_TITLE} {APP_VERSION}{star}")
+
+    def undo_action(self):
+        prev = self.undo.pop()
+        if not prev:
+            messagebox.showinfo(APP_TITLE, "Nothing to undo.")
+            return
+        steps, sel = prev
+        self.steps = steps
+        self._refresh_steps()
+        if sel:
+            self.tree.selection_set(*[str(i) for i in sel])
+        self._mark_dirty(True)
+
+    # ----- Rule edits -----
+    def add_step(self):
+        self._snapshot()
+        cat = "DLT"
+        kw = self._selected_keyword_from_list() or "FIND"
+        step = Step(id=len(self.steps) + 1, category=cat, keyword=kw, args=self._defaults(cat, kw))
+        self.steps.append(step)
+        self._refresh_steps()
+        self._mark_dirty(True)
+
+    def dup_step(self):
+        inds = self._selected_indices()
+        if not inds:
+            return
+        self._snapshot()
+        last = inds[-1]
+        copies = [copy.deepcopy(self.steps[i]) for i in inds]
+        for off, cp in enumerate(copies, start=1):
+            self.steps.insert(last + off, cp)
+        self._reindex()
+        self._refresh_steps()
+        self.tree.selection_set(*[str(last + i) for i in range(1, len(copies) + 1)])
+        self._mark_dirty(True)
+
+    def del_selected_rows(self):
+        inds = self._selected_indices()
+        if not inds:
+            return
+        self._snapshot()
+        first = inds[0]
+        for i in reversed(inds):
+            del self.steps[i]
+        self._reindex()
+        self._refresh_steps()
+        if self.steps:
+            new_idx = min(first, len(self.steps) - 1)
+            self.tree.selection_set(str(new_idx))
+        self.tree.focus_set()
+        self._mark_dirty(True)
+
+    def move_step(self, delta: int):
+        inds = self._selected_indices()
+        if not inds:
+            return
+        idx = inds[0]
+        new_idx = idx + delta
+        if new_idx < 0 or new_idx >= len(self.steps):
+            return
+        self._snapshot()
+        self.steps[idx], self.steps[new_idx] = self.steps[new_idx], self.steps[idx]
+        self._reindex()
+        self._refresh_steps()
+        self.tree.selection_set(str(new_idx))
+        self._mark_dirty(True)
+
+    # ----- Parameter editor -----
+    def _clear_param_editor(self):
+        for w in self.param_frame.winfo_children():
+            w.destroy()
+
+    def _defaults(self, cat: str, kw: str) -> Dict[str, Any]:
+        out = {}
+        for p in CATALOG[cat][kw]["params"]:
+            if "default" in p:
+                out[p["name"]] = p["default"]
+
+        if kw in ("FIND", "NOT_FIND"):
+            out.setdefault("name", f"Rule {len(self.steps) + 1}")
+            out.setdefault("pattern", "")
+        elif kw == "SEQUENCE":
+            out.setdefault("name", f"Rule {len(self.steps) + 1}")
+            out.setdefault("patterns", [])
+            out.setdefault("allow_gaps", True)
+        elif kw == "COMMENT":
+            out.setdefault("name", f"Note {len(self.steps) + 1}")
+            out.setdefault("text", "Explain the step or context.")
+        elif kw == "WAIT":
+            out.setdefault("name", f"Wait {len(self.steps) + 1}")
+            out.setdefault("millis", 1000)
+        elif kw == "VERIFY_PROMPT":
+            out.setdefault("name", f"Prompt {len(self.steps) + 1}")
+            out.setdefault("question", "Did the expected behavior occur?")
+            out.setdefault("default_yes", True)
+        return out
+
+    def _on_step_select(self, _evt=None):
+        inds = self._selected_indices()
+        if not inds:
+            self._clear_param_editor()
+            return
+        self._render_param_editor(self.steps[inds[0]])
+
+    def _render_param_editor(self, step: Step):
+        self._clear_param_editor()
+        spec = CATALOG[step.category][step.keyword]
+        ttk.Label(self.param_frame, text=f"{step.category} / {step.keyword} — {spec['description']}",
+                  wraplength=360).pack(anchor="w", pady=(0, 6))
+
+        editors = []
+        for p in spec["params"]:
+            row = ttk.Frame(self.param_frame)
+            row.pack(fill=tk.X, pady=2)
+            name = p["name"]
+            typ = p.get("type", "str")
+            required = p.get("required", False)
+            enum = p.get("enum")
+
+            label_txt = f"{name} ({typ})" + (" *" if required else "")
+            ttk.Label(row, text=label_txt).pack(side=tk.LEFT)
+
+            val = step.args.get(name, "")
+            if isinstance(val, list):
+                init = ", ".join(map(str, val))
+            else:
+                init = str(val) if val is not None else ""
+
+            var = tk.StringVar(value=init)
+
+            if enum:
+                widget = ttk.Combobox(row, textvariable=var, values=enum, state="readonly")
+            else:
+                widget = ttk.Entry(row, textvariable=var, width=36)
+            widget.pack(side=tk.LEFT, padx=6)
+            editors.append((name, typ, required, enum, var))
+
+        def apply_changes():
+            self._snapshot()
+            new_args: Dict[str, Any] = {}
+            for name, typ, required, enum, var in editors:
+                raw = var.get()
+                if raw is None:
+                    raw = ""
+                raw = raw.strip()
+
+                # Only skip truly empty; keep "0"
+                if raw == "":
+                    if required:
+                        messagebox.showerror(APP_TITLE, f"Parameter '{name}' is required.")
+                        return
+                    continue
+                try:
+                    coerced = coerce_value(raw, typ)
+                except Exception as ex:
+                    messagebox.showerror(APP_TITLE, f"Param '{name}': {ex}")
+                    return
+                if enum and coerced not in enum:
+                    messagebox.showerror(APP_TITLE, f"Param '{name}' not in allowed values {enum}")
+                    return
+                new_args[name] = coerced
+            step.args.update(new_args)
+            self._refresh_steps()
+            self._mark_dirty(True)
+            messagebox.showinfo(APP_TITLE, "Parameters updated.")
+
+        ttk.Button(self.param_frame, text="Apply Changes", command=apply_changes).pack(anchor="e", pady=8)
+
+        # Preview Prompt for VERIFY_PROMPT
+        if step.keyword == "VERIFY_PROMPT":
+            def preview_prompt():
+                question = step.args.get("question", "Did the expected behavior occur?")
+                default_yes = bool(step.args.get("default_yes", True))
+                resp = messagebox.askyesno(
+                    APP_TITLE, question,
+                    default=messagebox.YES if default_yes else messagebox.NO
+                )
+                messagebox.showinfo(APP_TITLE, f"You chose: {'Yes' if resp else 'No'} (preview only)")
+            ttk.Button(self.param_frame, text="Preview Prompt (Yes/No)", command=preview_prompt)\
+                .pack(anchor="w", pady=(6, 0))
+
+    # ----- Editing & copy -----
+    def _cell_at(self, x, y) -> Optional[Tuple[int, int]]:
+        row_id = self.tree.identify_row(y)
+        col_id = self.tree.identify_column(x)
+        if not row_id or not col_id:
+            return None
+        return (int(row_id), int(col_id.replace("#","")) - 1)
+
+    def _on_double_click_edit(self, event):
+        """Double-click should open editor for Keyword/Test step/VC."""
+        pos = self._cell_at(event.x, event.y)
+        if not pos:
+            return
+        row, col = pos
+        if col == 0:
+            return
+        self._open_inline_editor(str(row), col)
+
+    def _start_edit_current_cell(self, _evt=None):
+        sel = self._selected_index()
+        if sel is None:
+            return
+        self._open_inline_editor(str(sel), 2)  # default: Test step
+
+    def _maybe_open_keyword_dropdown(self, event):
+        """Single-click on the Keyword column opens the dropdown combobox."""
+        if getattr(self, "_drag_start", None) is not None:
+            return
+        row_id = self.tree.identify_row(event.y)
+        col_id = self.tree.identify_column(event.x)   # '#1'..'#4'
+        if not row_id or not col_id:
+            return
+        if col_id == "#2":
+            self._open_inline_editor(row_id, 1)
+
+    # Drag-select handlers
+    def _on_mouse_down(self, event):
+        row_id = self.tree.identify_row(event.y)
+        if row_id != "":
+            self._drag_start = int(row_id)
+            current_sel = set(self.tree.selection())
+            if row_id not in current_sel:
+                self.tree.selection_set(row_id)
+        else:
+            self._drag_start = None
+
+    def _on_mouse_drag(self, event):
+        if self._drag_start is None:
+            return
+        row_id = self.tree.identify_row(event.y)
+        if row_id != "":
+            start = min(self._drag_start, int(row_id))
+            end = max(self._drag_start, int(row_id))
+            self.tree.selection_set([str(i) for i in range(start, end + 1)])
+
+    def _open_inline_editor(self, row_id: str, col_index: int):
+        bbox = self.tree.bbox(row_id, f"#{col_index+1}")
+        if not bbox:
+            return
+        x, y, w, h = bbox
+        cur_vals = self.tree.item(row_id, "values")
+        current_value = cur_vals[col_index] if col_index < len(cur_vals) else ""
+        row = int(row_id)
+
+        self._destroy_inline_editor()
+
+        if col_index == 1:
+            cb = ttk.Combobox(self.tree, values=list(CATALOG["DLT"].keys()), state="readonly")
+            cleaned = (current_value or "")
+            cleaned = re.sub(r"^[^\s]+\s+", "", cleaned)  # remove badge
+            cleaned = cleaned.replace(" ▼", "")
+            cb.set(cleaned)
+            cb.place(x=x, y=y, width=w, height=h)
+            cb.focus()
+            cb.bind("<<ComboboxSelected>>", lambda e: self._commit_keyword_change(row, cb.get()))
+            cb.bind("<FocusOut>", lambda e: self._commit_keyword_change(row, cb.get()))
+            self._inline_editor = cb
+            self._inline_editor_info = {"row": row, "col_index": col_index}
+        else:
+            entry = tk.Entry(self.tree)
+            entry.insert(0, current_value)
+            entry.select_range(0, tk.END)
+            entry.focus()
+            if col_index == 2:
+                entry.configure(background=COLORS["teststep"])
+            elif col_index == 3:
+                entry.configure(background=COLORS["criteria"])
+            entry.place(x=x, y=y, width=w, height=h)
+            self._inline_editor = entry
+            self._inline_editor_info = {"row": row, "col_index": col_index}
+            entry.bind("<Return>", self._commit_inline_text)
+            entry.bind("<Escape>", lambda e: self._destroy_inline_editor())
+            entry.bind("<FocusOut>", self._commit_inline_text)
+
+    def _commit_keyword_change(self, row: int, new_kw: str):
+        if 0 <= row < len(self.steps):
+            self._snapshot()
+            step = self.steps[row]
+            step.keyword = new_kw
+            old_args = step.args
+            defaults = self._defaults(step.category, new_kw)
+            if new_kw == "COMMENT":
+                defaults["text"] = old_args.get("text") or old_args.get("name") or defaults.get("text", "")
+            else:
+                defaults["name"] = old_args.get("name", defaults.get("name", ""))
+            step.args = {**defaults, **old_args}
+        self._refresh_steps()
+        self.tree.selection_set(str(row))
+        self._destroy_inline_editor()
+        self._mark_dirty(True)
+
+    def _commit_inline_text(self, _evt=None):
+        if not self._inline_editor or not self._inline_editor_info:
+            return
+        new_text = self._inline_editor.get()
+        row = self._inline_editor_info["row"]
+        col_index = self._inline_editor_info["col_index"]
+        if 0 <= row < len(self.steps):
+            self._snapshot()
+            step = self.steps[row]
+            if col_index == 2:      # Test step
+                if step.keyword == "COMMENT":
+                    step.args["text"] = new_text
+                else:
+                    step.args["name"] = new_text
+            elif col_index == 3:    # VC
+                if step.keyword in ("FIND", "NOT_FIND"):
+                    step.args["pattern"] = new_text
+                elif step.keyword == "SEQUENCE":
+                    step.args["patterns"] = coerce_value(new_text, "list")
+                elif step.keyword == "WAIT":
+                    try:
+                        step.args["millis"] = int(new_text.strip())
+                    except Exception:
+                        pass
+                elif step.keyword == "VERIFY_PROMPT":
+                    step.args["question"] = new_text
+        self._refresh_steps()
+        self.tree.selection_set(str(row))
+        self._destroy_inline_editor()
+        self._mark_dirty(True)
+
+    def _destroy_inline_editor(self):
+        if self._inline_editor:
+            try:
+                self._inline_editor.destroy()
+            except Exception:
+                pass
+        self._inline_editor = None
+        self._inline_editor_info = None
+
+    # ----- Right-click & keyboard cell ops -----
+    def _show_tree_context_menu(self, event):
+        self._last_ctx_event = (event.x, event.y)
+        try:
+            self._ctx_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self._ctx_menu.grab_release()
+
+    def _edit_cell_from_context(self):
+        if not self._last_ctx_event:
+            return
+        x, y = self._last_ctx_event
+        pos = self._cell_at(x, y)
+        if not pos:
+            return
+        row, col = pos
+        if col == 0:
+            return
+        self._open_inline_editor(str(row), col)
+
+    def _copy_cell_from_context(self):
+        if not self._last_ctx_event:
+            return
+        x, y = self._last_ctx_event
+        self._copy_cell_at(x, y)
+
+    def _copy_cell_keyboard(self, _evt=None):
+        try:
+            x = self.winfo_pointerx() - self.tree.winfo_rootx()
+            y = self.winfo_pointery() - self.tree.winfo_rooty()
+            self._copy_cell_at(x, y)
+        except Exception:
+            pass
+
+    def _copy_cell_at(self, x, y):
+        pos = self._cell_at(x, y)
+        if not pos:
+            return
+        row, col = pos
+        values = self.tree.item(str(row), "values")
+        if not values or col >= len(values):
+            return
+        txt = str(values[col])
+        if col == 1:
+            txt = re.sub(r"^[^\s]+\s+", "", txt)
+            txt = txt.replace(" ▼", "")
+        self.clipboard_clear()
+        self.clipboard_append(txt)
+        self.update()
+        self._status_toast(f"Copied cell: {txt[:60]}{'...' if len(txt)>60 else ''}")
+
+    # ----- Excel paste / import / export -----
+    def _paste_excel_criteria(self):
+        """Toolbar: paste Excel column into Verification Criteria column (append/fill from selection)."""
+        try:
+            text = self.clipboard_get()
+        except Exception:
+            messagebox.showerror(APP_TITLE, "Clipboard is empty or not accessible.")
+            return
+        lines = [ln.strip() for ln in re.split(r"\r?\n", text) if ln.strip() != ""]
+        if not lines:
+            messagebox.showinfo(APP_TITLE, "No lines to paste.")
+            return
+
+        self._snapshot()
+        inds = self._selected_indices()
+        start_idx = inds[0] if inds else len(self.steps)
+
+        def assign_criteria(step: Step, txt: str):
+            if step.keyword == "SEQUENCE":
+                pats = step.args.get("patterns", [])
+                pats.append(txt)
+                step.args["patterns"] = pats
+            elif step.keyword == "COMMENT":
+                sep = "\n" if step.args.get("text") else ""
+                step.args["text"] = (step.args.get("text", "") + sep + txt)
+            elif step.keyword == "WAIT":
+                try:
+                    step.args["millis"] = int(txt)
+                except Exception:
+                    pass
+            elif step.keyword == "VERIFY_PROMPT":
+                step.args["question"] = txt
+            else:
+                step.args["pattern"] = txt
+
+        if len(self.steps) == 0 and start_idx == 0:
+            for i, txt in enumerate(lines, start=1):
+                st = Step(id=i, category="DLT", keyword="FIND", args=self._defaults("DLT", "FIND"))
+                st.args["name"] = f"Rule {i}"
+                assign_criteria(st, txt)
+                self.steps.append(st)
+            self._reindex(); self._refresh_steps(); self.tree.selection_set("0")
+            self._mark_dirty(True)
+            return
+
+        row = max(0, start_idx)
+        for txt in lines:
+            if row >= len(self.steps):
+                st = Step(id=row + 1, category="DLT", keyword="FIND", args=self._defaults("DLT", "FIND"))
+                st.args["name"] = f"Rule {row + 1}"
+                self.steps.append(st)
+            assign_criteria(self.steps[row], txt)
+            row += 1
+
+        self._reindex(); self._refresh_steps()
+        self.tree.selection_set(str(min(start_idx, len(self.steps) - 1)))
+        self._mark_dirty(True)
+
+    def _paste_excel_teststep(self):
+        """Toolbar: paste Excel column into Test step column (append/fill from selection)."""
+        try:
+            text = self.clipboard_get()
+        except Exception:
+            messagebox.showerror(APP_TITLE, "Clipboard is empty or not accessible.")
+            return
+        lines = [ln.strip() for ln in re.split(r"\r?\n", text) if ln.strip() != ""]
+        if not lines:
+            messagebox.showinfo(APP_TITLE, "No lines to paste.")
+            return
+
+        self._snapshot()
+        inds = self._selected_indices()
+        start_idx = inds[0] if inds else len(self.steps)
+
+        def assign_teststep(step: Step, txt: str, idx: int):
+            if step.keyword == "COMMENT":
+                step.args["text"] = txt or f"Note {idx}"
+            else:
+                step.args["name"] = txt or f"Rule {idx}"
+
+        if len(self.steps) == 0 and start_idx == 0:
+            for i, txt in enumerate(lines, start=1):
+                st = Step(id=i, category="DLT", keyword="FIND", args=self._defaults("DLT", "FIND"))
+                assign_teststep(st, txt, i)
+                self.steps.append(st)
+            self._reindex(); self._refresh_steps(); self.tree.selection_set("0")
+            self._mark_dirty(True)
+            return
+
+        row = max(0, start_idx)
+        for txt in lines:
+            if row >= len(self.steps):
+                st = Step(id=row + 1, category="DLT", keyword="FIND", args=self._defaults("DLT", "FIND"))
+                self.steps.append(st)
+            assign_teststep(self.steps[row], txt, row + 1)
+            row += 1
+
+        self._reindex(); self._refresh_steps()
+        self.tree.selection_set(str(min(start_idx, len(self.steps) - 1)))
+        self._mark_dirty(True)
+
+    def import_excel(self):
+        """Import Excel/CSV: Col A=Test step, Col B=Verification Criteria. Always APPENDS at end."""
+        path = filedialog.askopenfilename(
+            title="Import Excel/CSV",
+            filetypes=[("Excel or CSV", "*.xlsx *.csv"), ("Excel", "*.xlsx"), ("CSV", "*.csv"), ("All files", "*.*")]
+        )
+        if not path:
+            return
+
+        rows: List[List[str]] = []
+        ext = os.path.splitext(path)[1].lower()
+        try:
+            if ext == ".xlsx":
+                try:
+                    import openpyxl  # type: ignore
+                except Exception:
+                    messagebox.showerror(APP_TITLE, "Install 'openpyxl' (pip install openpyxl) or use CSV.")
+                    return
+                wb = openpyxl.load_workbook(path, data_only=True)
+                ws = wb.active
+                for r in ws.iter_rows(values_only=True):
+                    if r is None:
+                        continue
+                    def cell(v):
+                        if v is None: return ""
+                        return v if isinstance(v, str) else str(v)
+                    name = cell(r[0]).strip() if len(r) > 0 else ""
+                    patt = cell(r[1]).strip() if len(r) > 1 else ""
+                    if name == "" and patt == "":
+                        continue
+                    rows.append([name, patt])
+            else:
+                with open(path, "r", encoding="utf-8-sig", newline="") as f:
+                    reader = csv.reader(f)
+                    for r in reader:
+                        if not r:
+                            continue
+                        name = (r[0] if len(r) > 0 else "").strip()
+                        patt = (r[1] if len(r) > 1 else "").strip()
+                        if name == "" and patt == "":
+                            continue
+                        rows.append([name, patt])
+        except Exception as ex:
+            messagebox.showerror(APP_TITLE, f"Failed to import: {ex}")
+            return
+
+        if not rows:
+            messagebox.showinfo(APP_TITLE, "No data found in the selected file.")
+            return
+
+        self._snapshot()
+        start_idx = len(self.steps)
+        for i, (name, patt) in enumerate(rows, start=1):
+            st = Step(id=start_idx + i, category="DLT", keyword="FIND", args=self._defaults("DLT", "FIND"))
+            st.args["name"] = name if name else f"Rule {start_idx + i}"
+            st.args["pattern"] = patt
+            self.steps.append(st)
+
+        self._reindex()
+        self._refresh_steps()
+        self.tree.selection_set(str(start_idx))
+        self._mark_dirty(True)
+
+    def export_to_excel(self):
+        """Export only Test step + Verification Criteria to .xlsx (if openpyxl) or auto-fallback to .csv."""
+        if not self.steps:
+            messagebox.showinfo(APP_TITLE, "No steps to export.")
+            return
+
+        path = filedialog.asksaveasfilename(
+            title="Export to Excel",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx"), ("CSV", "*.csv")],
+            initialfile="TRE_testcases.xlsx",
+        )
+        if not path:
+            return
+
+        # Build rows (A=Test step, B=Verification Criteria)
+        rows = []
+        for st in self.steps:
+            teststep = st.args.get("name", "") if st.keyword != "COMMENT" else st.args.get("text", "")
+            if st.keyword == "SEQUENCE":
+                vc = ", ".join(st.args.get("patterns", []))
+            elif st.keyword == "WAIT":
+                vc = f"{st.args.get('millis', 1000)} ms"
+            elif st.keyword == "VERIFY_PROMPT":
+                vc = st.args.get("question", "")
+            else:
+                vc = st.args.get("pattern", "")
+            rows.append([teststep, vc])
+
+        ext = os.path.splitext(path)[1].lower()
+
+        # If user picked CSV, write CSV and exit
+        if ext == ".csv":
+            try:
+                with open(path, "w", encoding="utf-8", newline="") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(["Test step", "Verification Criteria"])
+                    writer.writerows(rows)
+                self._status_toast(f"Exported CSV: {path}")
+            except Exception as ex:
+                messagebox.showerror(APP_TITLE, f"Export failed: {ex}")
+            return
+
+        # User picked XLSX — try openpyxl; if missing, auto-fallback to CSV
+        try:
+            import openpyxl  # type: ignore
+        except Exception:
+            csv_path = os.path.splitext(path)[0] + ".csv"
+            try:
+                with open(csv_path, "w", encoding="utf-8", newline="") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(["Test step", "Verification Criteria"])
+                    writer.writerows(rows)
+                messagebox.showinfo(
+                    APP_TITLE,
+                    "openpyxl not found. Exported CSV instead:\n\n" + csv_path
+                )
+                self._status_toast(f"Exported CSV: {csv_path}")
+            except Exception as ex:
+                messagebox.showerror(APP_TITLE, f"Export failed: {ex}")
+            return
+
+        # We have openpyxl — write real XLSX
+        try:
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "TestCases"
+            ws.append(["Test step", "Verification Criteria"])
+            for r in rows:
+                ws.append(r)
+            ws.column_dimensions["A"].width = 60
+            ws.column_dimensions["B"].width = 90
+            wb.save(path)
+            self._status_toast(f"Exported Excel: {path}")
+        except Exception as ex:
+            messagebox.showerror(APP_TITLE, f"Export failed: {ex}")
+
+    # ----- File ops -----
+    def new_doc(self):
+        if not self._confirm_discard_or_save():
+            return
+        self.steps = []
+        self._last_save_path = None
+        self._refresh_steps()
+        self._clear_param_editor()
+        self._mark_dirty(False)
+
+    def open_json(self):
+        if not self._confirm_discard_or_save():
+            return
+        path = filedialog.askopenfilename(title="Open Rules JSON", filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+
+            self.steps = []
+
+            if isinstance(data, list):
+                rules = data
+            elif isinstance(data, dict) and "rules" in data:
+                rules = data["rules"]
+            else:
+                raise ValueError("Unsupported JSON shape. Expect array or {rules:[...]}.")
+
+            for i, r in enumerate(rules, start=1):
+                cat = "DLT"; kw = "FIND"; args: Dict[str, Any] = {}
+                if "comment" in r:
+                    kw = "COMMENT"; args = {"name": r.get("name", f"Note {i}"), "text": r.get("comment","")}
+                elif "find" in r:
+                    find = r["find"]
+                    args = {"name": r.get("name", f"Rule {i}")}
+                    args["pattern"] = find.get("pattern", "")
+                    if "min_count" in find: args["min_count"] = find["min_count"]
+                    if "max_count" in find: args["max_count"] = find["max_count"]
+                    filt = r.get("filters", {})
+                    args.update({k: v for k, v in filt.items() if k in ("ecu_id", "context_id", "level")})
+                    kw = "FIND" if find.get("max_count", None) != 0 else "NOT_FIND"
+                elif "sequence" in r:
+                    args = {"name": r.get("name", f"Rule {i}")}
+                    seq = r["sequence"]
+                    args["patterns"] = seq.get("patterns", [])
+                    args["allow_gaps"] = seq.get("allow_gaps", True)
+                    kw = "SEQUENCE"
+                elif "find" in r and "PROMPT_YN" in r["find"].get("pattern",""):
+                    kw = "VERIFY_PROMPT"
+                    args = {"name": r.get("name", f"Prompt {i}")}
+                elif "find" in r and r["find"].get("pattern","").startswith("WAIT "):
+                    kw = "WAIT"
+                    args = {"name": r.get("name", f"Wait {i}")}
+                self.steps.append(Step(id=i, category=cat, keyword=kw, args=args))
+
+            self._refresh_steps()
+            self._last_save_path = path
+            self._mark_dirty(False)
+
+        except Exception as ex:
+            messagebox.showerror(APP_TITLE, f"Failed to open: {ex}")
+
+    def save_json(self):
+        payload = self._build_payload()
+        if not self._last_save_path:
+            return self.save_as_json()
+        try:
+            with open(self._last_save_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            self._status_toast(f"Saved to {self._last_save_path}")
+            self._mark_dirty(False)
+        except Exception as ex:
+            messagebox.showerror(APP_TITLE, f"Failed to save: {ex}")
+
+    def save_as_json(self):
+        payload = self._build_payload()
+        path = filedialog.asksaveasfilename(
+            title="Save Rules JSON As…",
+            defaultextension=".json",
+            filetypes=[("JSON", "*.json")],
+            initialfile="TRE_rules.json",
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            self._last_save_path = path
+            self._status_toast(f"Saved to {path}")
+            self._mark_dirty(False)
+        except Exception as ex:
+            messagebox.showerror(APP_TITLE, f"Failed to save: {ex}")
+
+    def export_json(self):
+        try:
+            self._validate()
+        except Exception as ex:
+            messagebox.showerror(APP_TITLE, f"Validation failed: {ex}")
+            return
+
+        payload = self._build_payload()
+        path = filedialog.asksaveasfilename(
+            title="Export Rules",
+            defaultextension=".json",
+            filetypes=[("JSON", "*.json")],
+            initialfile="TRE_rules_export.json",
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            self._status_toast("Exported.")
+        except Exception as ex:
+            messagebox.showerror(APP_TITLE, f"Failed to export: {ex}")
+
+    # ----- Validate / payload -----
+    def _validate(self):
+        if not self.steps:
+            raise ValueError("No rules present.")
+        for s in self.steps:
+            spec = CATALOG[s.category][s.keyword]
+            for p in spec["params"]:
+                if p.get("required"):
+                    if p["name"] not in s.args or s.args.get(p["name"]) in (None, ""):
+                        raise ValueError(f"Rule {s.id} {s.keyword}: missing required param '{p['name']}'")
+                if p.get("enum") and p["name"] in s.args:
+                    if s.args[p["name"]] not in p["enum"]:
+                        raise ValueError(f"Rule {s.id} {s.keyword}: param '{p['name']}' not in {p['enum']}")
+
+    def _build_payload(self):
+        return [make_rule_from_step(s) for s in self.steps]
+
+    # ----- Close / prompts -----
+    def _confirm_discard_or_save(self) -> bool:
+        if not self._dirty:
+            return True
+        resp = messagebox.askyesnocancel(APP_TITLE, "You have unsaved changes. Save before continuing?")
+        if resp is None:   # cancel
+            return False
+        if resp:           # yes -> save
+            self.save_json()
+            return not self._dirty
+        return True        # no -> discard
+
+    def _on_close(self):
+        if self._confirm_discard_or_save():
+            self.destroy()
+
+    # ----- Misc helpers -----
+    def _status_toast(self, text: str, ms: int = 1200):
+        top = tk.Toplevel(self)
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        x = self.winfo_rootx() + 40
+        y = self.winfo_rooty() + 40
+        top.geometry(f"+{x}+{y}")
+        tk.Label(top, text=text, bg="#333", fg="#fff", padx=10, pady=6).pack()
+        top.after(ms, top.destroy)
+
+    # ----- Keyboard handlers -----
+    def _undo_kb(self, _evt=None): self.undo_action()
+    def _delete_rows_kb(self, _evt=None): self.del_selected_rows()
+    def _copy_rows(self):
+        inds = self._selected_indices()
+        if not inds:
+            return
+        self._rows_clipboard = [copy.deepcopy(self.steps[i]) for i in inds]
+        self._status_toast(f"Copied {len(self._rows_clipboard)} row(s).")
+    def _paste_rows(self):
+        if not self._rows_clipboard:
+            return
+        inds = self._selected_indices()
+        insert_at = inds[-1] if inds else (len(self.steps) - 1)
+        if insert_at < 0:
+            insert_at = -1
+        self._snapshot()
+        for off, st in enumerate(self._rows_clipboard, start=1):
+            self.steps.insert(insert_at + off, copy.deepcopy(st))
+        self._reindex()
+        self._refresh_steps()
+        self.tree.selection_set(*[str(insert_at + i) for i in range(1, len(self._rows_clipboard) + 1)])
+        self._mark_dirty(True)
+
+    # ----- View / Row height -----
+    def _set_row_height(self, px: int):
+        style = ttk.Style(self)
+        style.configure("Treeview", rowheight=px)
+
+    # ----- Help/About -----
+    def show_help(self):
+        win = tk.Toplevel(self)
+        win.title("Help — Test Builder")
+        win.geometry("900x720")
+        txt = tk.Text(win, wrap="word")
+        txt.pack(fill=tk.BOTH, expand=True)
+        txt.insert(
+            "1.0",
+            (
+                "Test Builder — Features Overview\n\n"
+                "General\n"
+                "• Category: DLT is active; CAN/Ethernet/HMI are shown as (under development).\n"
+                "• DLT Keywords: FIND, NOT_FIND, SEQUENCE, COMMENT, WAIT, VERIFY_PROMPT.\n"
+                "• Column header colors: Keyword (pale yellow), Test step (pale peach), Verification Criteria (pale blue).\n"
+                "• Keyword badges: FIND 🟢, NOT_FIND 🔴, SEQUENCE 🔵, COMMENT 🟡, WAIT ⏳, VERIFY_PROMPT ❓.\n\n"
+                "Editing\n"
+                "• Double-click a cell to EDIT (Keyword opens dropdown; Test step/VC open text editor).\n"
+                "• Single-click Keyword cell opens the dropdown immediately.\n"
+                "• Right-click a cell → Edit cell / Copy cell (Ctrl+Shift+C also copies cell).\n"
+                "• Ctrl+D deletes selected rows. Ctrl+Z undo. Move Up/Down and Duplicate supported.\n"
+                "• Drag with left mouse button to select multiple rows (Excel-like).\n\n"
+                "Excel / Clipboard\n"
+                "• File → Import Excel… (XLSX/CSV) APPENDS rows at the end (Col A=Test step, Col B=VC).\n"
+                "• Toolbar: Paste Excel → VC fills Verification Criteria; Paste Excel → Test step fills names.\n"
+                "• File → Export to Excel… exports only Test step + Verification Criteria to XLSX/CSV (auto-fallback).\n\n"
+                "Parameters Panel\n"
+                "• Edit params like pattern, min_count, max_count (supports 0), patterns list, allow_gaps, etc.\n"
+                "• VERIFY_PROMPT shows a Preview button to try the Yes/No dialog during authoring.\n\n"
+                "View\n"
+                "• View menu (next to File) with ✓: Compact / Comfortable / Large row heights.\n\n"
+                "Files\n"
+                "• Save (Ctrl+S), Save As (Ctrl+Shift+S), Export (rules JSON), Export to Excel (2 columns).\n"
+                "• Prompt to save on close if there are unsaved changes.\n\n"
+                "Export / TRE\n"
+                "• FIND/NOT_FIND export as: { \"find\": { \"pattern\": ..., \"literal\": true, ... } }.\n"
+                "• SEQUENCE exports as: { \"sequence\": { \"patterns\": [...], \"allow_gaps\": ... } }.\n"
+                "• WAIT/VERIFY_PROMPT export as friendly 'find' patterns for compatibility.\n"
+            ),
+        )
+        txt.configure(state="disabled")
+
+    def show_about(self):
+        messagebox.showinfo(
+            "About",
+            f"{APP_TITLE} {APP_VERSION}\nBuild TRE-aligned verification rules for DLT logs."
+        )
+
+# ---------------------------
+# Entrypoint
+# ---------------------------
+def main():
+    app = RuleBuilderApp()
+    app.mainloop()
+
+if __name__ == "__main__":
+    main()
